@@ -32,6 +32,7 @@ APP_DIR="${APP_DIR:-/opt/marzban}"
 DATA_DIR="${DATA_DIR:-/var/lib/marzban}"
 STATE_DIR="${STATE_DIR:-/root/marzban-migration}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-120}"
+REPL_PORT="${REPL_PORT:-13306}"   # loopback port on the new server for the MySQL live-sync tunnel
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 REMOTE_SELF="$STATE_DIR/migrate.sh"
@@ -176,6 +177,24 @@ mz_cid() { dc ps -q marzban 2>/dev/null | head -1; }
 mz_running() { local c; c="$(mz_cid)"; [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Running}}' "$c")" = true ]; }
 db_service() { dc config --services 2>/dev/null | grep -xE 'mysql|mariadb' | head -1 || true; }
 
+# MySQL/MariaDB on the OLD server: admin login, data folder, databases to copy
+load_db_info() {
+    local cid; cid="$(dc ps -q "$DB_SVC")"
+    [ -n "$cid" ] || die "the $DB_SVC container is not running"
+    DB_ADMIN_PASS="$(docker exec "$cid" printenv MYSQL_ROOT_PASSWORD 2>/dev/null || docker exec "$cid" printenv MARIADB_ROOT_PASSWORD 2>/dev/null || true)"
+    if [ -n "$DB_ADMIN_PASS" ] && docker exec -e MYSQL_PWD="$DB_ADMIN_PASS" "$cid" sh -c 'c=$(command -v mariadb || command -v mysql); $c -uroot -N -e "SELECT 1"' >/dev/null 2>&1; then
+        DB_ADMIN_USER=root
+    else
+        warn "MySQL root login not usable, using Marzban's own database user"
+        DB_ADMIN_USER="$DB_USER"; DB_ADMIN_PASS="$DB_PASS"
+    fi
+    DB_LIST="$(docker exec -e MYSQL_PWD="$DB_ADMIN_PASS" "$cid" sh -c 'c=$(command -v mariadb || command -v mysql); if [ "$0" = root ]; then $c -uroot -N -e "SHOW DATABASES"; else $c -u"$0" -h127.0.0.1 -N -e "SHOW DATABASES"; fi' "$DB_ADMIN_USER" \
+        | grep -vxE 'information_schema|performance_schema|mysql|sys' | tr '\n' ' ')"
+    case " $DB_LIST " in *" $DB_NAME "*) ;; *) die "database '$DB_NAME' not found in $DB_SVC";; esac
+    MYSQL_DATADIR="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Source}}{{end}}{{end}}' "$cid")"
+    [ "$MYSQL_DATADIR" != "$DATA_DIR" ] || die "MySQL data folder is $DATA_DIR itself; send the audit output"
+}
+
 # python helper: in the running container, or a throwaway one when stopped
 mzpy() {
     local c; c="$(mz_cid)"
@@ -190,7 +209,7 @@ load_info() {
     INFO="$(mzpy info)" || die "could not read Marzban settings from its container"
     _get() { printf '%s\n' "$INFO" | sed -n "s/^$1=//p" | head -1; }
     DB_KIND="$(_get DB_KIND)"; SQLITE_PATH="$(_get SQLITE_PATH)"
-    DB_NAME="$(_get DB_NAME)"; DB_USER="$(_get DB_USER)"; DB_PASS="$(_get DB_PASS_B64 | base64 -d 2>/dev/null || true)"
+    DB_NAME="$(_get DB_NAME)"; DB_USER="$(_get DB_USER)"; DB_PORT="$(_get DB_PORT)"; DB_PASS="$(_get DB_PASS_B64 | base64 -d 2>/dev/null || true)"
     API_HOST="$(_get API_HOST)"; API_PORT="$(_get API_PORT)"; API_UDS="$(_get API_UDS)"; API_SSL="$(_get API_SSL)"
     SSL_CERT="$(_get SSL_CERT)"; SSL_KEY="$(_get SSL_KEY)"; XRAY_JSON="$(_get XRAY_JSON)"
     USERS="$(_get USERS)"
@@ -213,7 +232,7 @@ rsh() { ssh "${SSH_OPTS[@]}" "$NEW_SSH_USER@$NEW_IP" "$@"; }
 RSYNC_SSH="ssh ${SSH_OPTS[*]}"
 # run a subcommand of this same script on the new server
 remote() {
-    rsh "OLD_IP='$OLD_IP' NEW_IP='$NEW_IP' APP_DIR='$APP_DIR' DATA_DIR='$DATA_DIR' STATE_DIR='$STATE_DIR' HEALTH_TIMEOUT='$HEALTH_TIMEOUT' PROJECT='$PROJECT' bash '$REMOTE_SELF' _remote $*"
+    rsh "OLD_IP='$OLD_IP' NEW_IP='$NEW_IP' APP_DIR='$APP_DIR' DATA_DIR='$DATA_DIR' STATE_DIR='$STATE_DIR' HEALTH_TIMEOUT='$HEALTH_TIMEOUT' REPL_PORT='$REPL_PORT' PROJECT='$PROJECT' bash '$REMOTE_SELF' _remote $*"
 }
 
 ensure_ssh() {
@@ -404,16 +423,57 @@ r_main() {
     restore-sqlite)  # $1 = uploaded snapshot, $2 = db path
         rm -f "$2" "$2-wal" "$2-shm" "$2-journal"
         mv "$1" "$2" ;;
-    restore-mysql)   # dump on stdin; $1 = db service, $2 = user, $3 = b64 pass
-        local svc=$1 user=$2 pass cid
-        pass="$(printf '%s' "$3" | base64 -d)"
-        dc up -d "$svc" >/dev/null
+    restore-mysql)   # dump on stdin; $1 db service, $2 admin user, $3 b64 admin pass, $4 app user, $5 b64 app pass, $6 app db
+        local svc=$1 user=$2 pass apu=$4 app cid ok=0 h=-h127.0.0.1 flush
+        pass="$(printf '%s' "$3" | base64 -d)"; app="$(printf '%s' "$5" | base64 -d)"
+        [ "$user" = root ] && h=""
+        dc up -d "$svc" >/dev/null 2>&1
         cid="$(dc ps -q "$svc")"
-        for _ in $(seq 1 90); do
-            docker exec -e MYSQL_PWD="$pass" "$cid" sh -c 'c=$(command -v mariadb || command -v mysql); $c -u"$0" -h127.0.0.1 -e "SELECT 1"' "$user" >/dev/null 2>&1 && break
+        # ready = answers on TCP (during first-time setup MySQL runs without TCP)
+        for _ in $(seq 1 150); do
+            docker exec "$cid" sh -c 'a=$(command -v mariadb-admin || command -v mysqladmin); $a -h127.0.0.1 --protocol=tcp ping' >/dev/null 2>&1 && { ok=1; break; }
             sleep 2
         done
-        gunzip | docker exec -i -e MYSQL_PWD="$pass" "$cid" sh -c 'c=$(command -v mariadb || command -v mysql); exec $c -u"$0" -h127.0.0.1' "$user" ;;
+        [ $ok = 1 ] || die "MySQL did not start on the new server"
+        sql() { docker exec -i -e MYSQL_PWD="$pass" "$cid" sh -c 'c=$(command -v mariadb || command -v mysql); exec $c -u"$0" $1 -N' "$user" "$h"; }
+        for _ in $(seq 1 30); do echo "SELECT 1;" | sql >/dev/null 2>&1 && break; sleep 2; done
+        if [ "$user" = root ]; then
+            echo "STOP REPLICA; RESET REPLICA ALL;" | sql >/dev/null 2>&1 || true
+            flush="$(echo "SELECT @@GLOBAL.innodb_flush_log_at_trx_commit;" | sql 2>/dev/null || echo 1)"
+            echo "SET GLOBAL innodb_flush_log_at_trx_commit=2;" | sql
+            { echo "SET SESSION sql_log_bin=0;"; gunzip; } | sql
+            echo "SET GLOBAL innodb_flush_log_at_trx_commit=${flush:-1};" | sql
+            if [ -n "$apu" ] && [ "$apu" != root ]; then   # make sure Marzban's own login works here
+                local pe="${app//\\/\\\\}"; pe="${pe//\'/\\\'}"
+                printf "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER '%s'@'%%' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%'; FLUSH PRIVILEGES;\n" \
+                    "$apu" "$pe" "$apu" "$pe" "$6" "$apu" | sql
+            fi
+        else
+            gunzip | sql
+        fi ;;
+    repl-start)   # live sync from the old MySQL through the SSH tunnel; $1 svc $2 b64 root pass $3 server_id $4 b64 file $5 pos $6 b64 filter
+        local pass pe file filter st
+        pass="$(printf '%s' "$2" | base64 -d)"; file="$(printf '%s' "$4" | base64 -d)"; filter="$(printf '%s' "$6" | base64 -d)"
+        pe="${pass//\\/\\\\}"; pe="${pe//\'/\\\'}"
+        printf "STOP REPLICA; RESET REPLICA ALL; SET GLOBAL server_id=%s; CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1', SOURCE_PORT=%s, SOURCE_USER='root', SOURCE_PASSWORD='%s', SOURCE_LOG_FILE='%s', SOURCE_LOG_POS=%s, GET_SOURCE_PUBLIC_KEY=1; CHANGE REPLICATION FILTER REPLICATE_WILD_DO_TABLE=(%s); START REPLICA;\n" \
+            "$3" "$REPL_PORT" "$pe" "$file" "$5" "$filter" | r_sql "$1" "$pass" >/dev/null
+        for _ in $(seq 1 30); do
+            st="$(echo "SELECT CONCAT(c.SERVICE_STATE, '/', a.SERVICE_STATE) FROM performance_schema.replication_connection_status c, performance_schema.replication_applier_status a;" | r_sql "$1" "$pass")"
+            [ "$st" = "ON/ON" ] && { echo ok; exit 0; }
+            sleep 1
+        done
+        echo "    live sync state: $st"
+        echo "SELECT LAST_ERROR_MESSAGE FROM performance_schema.replication_connection_status UNION ALL SELECT LAST_ERROR_MESSAGE FROM performance_schema.replication_applier_status_by_worker;" | r_sql "$1" "$pass" | grep . | sed 's/^/    /'
+        exit 1 ;;
+    repl-finish)  # wait until everything up to the old server's position is applied; $1 svc $2 b64 pass $3 b64 file $4 pos
+        local pass file r
+        pass="$(printf '%s' "$2" | base64 -d)"; file="$(printf '%s' "$3" | base64 -d)"
+        r="$(printf "SELECT SOURCE_POS_WAIT('%s', %s, 60);\n" "$file" "$4" | r_sql "$1" "$pass")"
+        case "$r" in ''|NULL|-*) echo "    live sync did not catch up (result: $r)"; exit 1 ;; esac
+        echo "STOP REPLICA; RESET REPLICA ALL;" | r_sql "$1" "$pass" >/dev/null ;;
+    repl-stop)    # $1 svc $2 b64 pass
+        [ -n "$(dc ps -q "$1" 2>/dev/null)" ] || exit 0
+        echo "STOP REPLICA; RESET REPLICA ALL;" | r_sql "$1" "$(printf '%s' "$2" | base64 -d)" >/dev/null 2>&1 || true ;;
     update-hosts)
         mzpy update-hosts "$OLD_IP" "$NEW_IP" ;;
     count)
@@ -428,6 +488,10 @@ r_main() {
         echo "$busy" ;;
     *) die "unknown remote command $sub" ;;
     esac
+}
+
+r_sql() { # svc root-pass ; SQL on stdin, runs as MySQL root inside the container
+    docker exec -i -e MYSQL_PWD="$2" "$(dc ps -q "$1")" sh -c 'c=$(command -v mariadb || command -v mysql); exec $c -uroot -N'
 }
 
 wait_healthy() { # url ports...
@@ -467,7 +531,8 @@ preflight() {
     load_info
     case "$DB_KIND" in
         sqlite) case "$SQLITE_PATH" in "$DATA_DIR"/*) ;; *) die "SQLite file $SQLITE_PATH is not under $DATA_DIR";; esac ;;
-        mysql)  DB_SVC="$(db_service)"; [ -n "$DB_SVC" ] || die "MySQL is not a service in $APP_DIR/docker-compose.yml (external DB: not handled, send the audit)";;
+        mysql)  DB_SVC="$(db_service)"; [ -n "$DB_SVC" ] || die "MySQL is not a service in $APP_DIR/docker-compose.yml (external DB: not handled, send the audit)"
+                load_db_info ;;
         *) die "unsupported database type: $DB_KIND" ;;
     esac
     [ -z "$API_UDS" ] || die "Marzban listens on a unix socket (behind nginx); this layout needs a manual plan - send the audit output"
@@ -480,11 +545,28 @@ preflight() {
         case "$owner" in ""|xray|python*|uvicorn|marzban) ;; *) bad+="$p($owner) " ;; esac
     done
     [ -z "$bad" ] || die "these ports belong to other programs, not Marzban: $bad- send the audit output"
+    check_ipv6
+}
+
+# the forwarder covers IPv4 only: say so if anyone reaches Marzban over IPv6
+check_ipv6() {
+    local n v6 d a hit=""
+    n="$(ss -Htn6 state established 2>/dev/null | awk -v ports=" $FWD_PORTS " '{k=split($3,a,":"); if (index(ports, " " a[k] " ") && $3 !~ /::ffff:/) n++} END{print n+0}')"
+    [ "$n" = 0 ] || warn "$n open connections reach Marzban over IPv6 right now; after the cutover IPv6 is NOT forwarded"
+    v6="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/{sub(/\/.*/,"",$2); print $2}')"
+    [ -n "$v6" ] || return 0
+    for d in $( { printf '%s\n' "$INFO" | sed -n 's/^HOST_ADDR=//p'; grep -hoE 'https?://[A-Za-z0-9.-]+' "$APP_DIR/.env" | sed -E 's#https?://##'; } | grep -E '[a-z]' | grep -v '[{}*]' | sort -u); do
+        for a in $(getent ahostsv6 "$d" 2>/dev/null | awk '{print $1}' | sort -u); do
+            grep -qxF "$a" <<<"$v6" && hit+="$d "
+        done
+    done
+    [ -z "$hit" ] || warn "these domains have an AAAA (IPv6) record pointing at this server: $hit- delete those AAAA records before the cutover"
 }
 
 show_plan() {
     info "Marzban project: $PROJECT   database: $DB_KIND   users: $USERS"
     info "API: $(api_url "$OLD_IP")"
+    [ "$DB_KIND" != mysql ] || info "MySQL: service $DB_SVC, login $DB_ADMIN_USER, databases: $DB_LIST, data folder ${MYSQL_DATADIR:-docker volume} (not copied as files)"
     info "ports to move/forward: $FWD_PORTS"
     if [ -n "$NODES" ]; then info "nodes: $(echo "$NODES" | awk '{printf "%s ", $1}')"; else info "nodes: none"; fi
     local hosts; hosts="$(printf '%s\n' "$INFO" | sed -n 's/^HOST_ADDR=//p' | tr '\n' ' ')"
@@ -494,7 +576,12 @@ show_plan() {
 
 sync_files() {
     local excl=(--exclude "/${SQLITE_PATH#"$DATA_DIR"/}" --exclude "/${SQLITE_PATH#"$DATA_DIR"/}-*" --exclude '.nxmig-*')
-    [ "$DB_KIND" = sqlite ] || excl=(--exclude '.nxmig-*')
+    if [ "$DB_KIND" = mysql ]; then
+        excl=(--exclude '.nxmig-*')
+        # the live MySQL files are never copied (the database goes over as a dump);
+        # the new server keeps its own MySQL folder between runs
+        case "$MYSQL_DATADIR" in "$DATA_DIR"/*) excl+=(--exclude "/${MYSQL_DATADIR#"$DATA_DIR"/}/") ;; esac
+    fi
     rsh "mkdir -p '$APP_DIR' '$DATA_DIR'"
     rsync -aH --numeric-ids --delete -e "$RSYNC_SSH" "$APP_DIR/" "$NEW_SSH_USER@$NEW_IP:$APP_DIR/"
     rsync -aH --numeric-ids --delete "${excl[@]}" -e "$RSYNC_SSH" "$DATA_DIR/" "$NEW_SSH_USER@$NEW_IP:$DATA_DIR/"
@@ -518,15 +605,22 @@ sync_files() {
 }
 
 sync_images() {
-    local cid img id
-    for cid in $(dc ps -aq); do
-        img="$(docker inspect -f '{{.Config.Image}}' "$cid")"; id="$(docker inspect -f '{{.Image}}' "$cid")"
-        if [ "$(rsh "docker image inspect -f '{{.Id}}' '$img' 2>/dev/null" || true)" = "$id" ]; then
-            info "image $img already on the new server"
-        else
-            info "copying image $img"
-            docker save "$img" | gzip -1 | rsh "gunzip | docker load" >/dev/null
+    local la ra cid img dig have
+    la="$(docker info -f '{{.Architecture}}')"; ra="$(rsh "docker info -f '{{.Architecture}}'")"
+    info "CPU: old server $la, new server $ra"
+    for img in $(for cid in $(dc ps -aq); do docker inspect -f '{{.Config.Image}}' "$cid"; done | sort -u); do
+        # pull the exact same version by digest: works across CPU types (arm64 <-> amd64)
+        dig="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$img" 2>/dev/null | grep . | head -1 || true)"
+        if [ -n "$dig" ]; then
+            have="$(rsh "docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' '$img' 2>/dev/null" || true)"
+            if grep -qxF "$dig" <<<"$have"; then info "image $img already on the new server"; continue; fi
+            info "pulling $img on the new server (exact version ${dig#*@})"
+            if rsh "docker pull -q '$dig' >/dev/null && docker tag '$dig' '$img'"; then continue; fi
+            warn "pulling $dig on the new server failed"
         fi
+        [ "$la" = "$ra" ] || die "image $img cannot be copied: no registry digest (or the pull failed) and the CPU types differ ($la vs $ra)"
+        info "copying image $img"
+        docker save "$img" | gzip -1 | rsh "gunzip | docker load" >/dev/null
     done
 }
 
@@ -540,10 +634,69 @@ db_to_new() { # copy a consistent database snapshot to the new server
         remote restore-sqlite "'$DATA_DIR/.nxmig-upload.sqlite3'" "'$SQLITE_PATH'"
     else
         local cid; cid="$(dc ps -q "$DB_SVC")"
-        docker exec -e MYSQL_PWD="$DB_PASS" "$cid" sh -c \
-            'd=$(command -v mariadb-dump || command -v mysqldump); exec $d -u"$0" -h127.0.0.1 --single-transaction --quick --routines --triggers --add-drop-database --databases "$1"' \
-            "$DB_USER" "$DB_NAME" | gzip -1 | remote restore-mysql "$DB_SVC" "'$DB_USER'" "$(printf '%s' "$DB_PASS" | base64 -w0)"
+        # shellcheck disable=SC2086
+        docker exec -e MYSQL_PWD="$DB_ADMIN_PASS" "$cid" sh -c \
+            'd=$(command -v mariadb-dump || command -v mysqldump); u=$1; shift; h=-h127.0.0.1; [ "$u" = root ] && h=""
+             exec $d -u"$u" $h --single-transaction --quick --routines --triggers --add-drop-database --databases "$@"' \
+            sh "$DB_ADMIN_USER" $DB_LIST \
+          | gzip -1 | remote restore-mysql "$DB_SVC" "'$DB_ADMIN_USER'" "$(printf '%s' "$DB_ADMIN_PASS" | base64 -w0)" \
+                "'$DB_USER'" "$(printf '%s' "$DB_PASS" | base64 -w0)" "'$DB_NAME'"
     fi
+}
+
+# ---- MySQL live sync (replication) so the API pause is only a few seconds ----
+mysql_old() { docker exec -i -e MYSQL_PWD="$DB_ADMIN_PASS" "$(dc ps -q "$DB_SVC")" sh -c 'c=$(command -v mariadb || command -v mysql); exec $c -uroot -N'; }
+repl_possible() {
+    [ "$DB_KIND" = mysql ] && [ "$DB_ADMIN_USER" = root ] || return 1
+    local v; v="$(echo 'SELECT @@log_bin, @@version;' | mysql_old 2>/dev/null)" || return 1
+    set -- $v
+    [ "${1:-0}" = 1 ] || return 1
+    case "${2:-}" in *[Mm]aria*|5.*|8.0.[0-9]|8.0.[0-9]-*|8.0.1[0-9]*|8.0.2[0-5]*|"") return 1 ;; esac
+    return 0
+}
+binlog_pos() { { echo 'SHOW BINARY LOG STATUS;' | mysql_old 2>/dev/null || echo 'SHOW MASTER STATUS;' | mysql_old; } | awk 'NR==1{print $1, $2}'; }
+b64() { printf '%s' "$1" | base64 -w0; }
+tunnel() { ssh "${SSH_OPTS[@]}" -O "$1" -R "127.0.0.1:$REPL_PORT:127.0.0.1:${DB_PORT:-3306}" "$NEW_SSH_USER@$NEW_IP" 2>/dev/null; }
+repl_start() {
+    local dump="$STATE_DIR/repl-dump.sql.gz" p file pos sid filter d cid
+    cid="$(dc ps -q "$DB_SVC")"
+    rm -f "$dump"
+    # shellcheck disable=SC2086
+    docker exec -e MYSQL_PWD="$DB_ADMIN_PASS" "$cid" sh -c 'exec mysqldump -uroot --single-transaction --source-data=2 --quick --routines --triggers --add-drop-database --databases "$@"' sh $DB_LIST \
+        | gzip -1 >"$dump" || return 1
+    p="$( { zcat "$dump" || true; } | grep -m1 -oE "SOURCE_LOG_FILE='[^']+', SOURCE_LOG_POS=[0-9]+" || true)"
+    [ -n "$p" ] || { warn "no binlog position in the dump"; return 1; }
+    file="$(sed -E "s/.*FILE='([^']+)'.*/\1/" <<<"$p")"; pos="${p##*=}"
+    remote restore-mysql "$DB_SVC" "'root'" "$(b64 "$DB_ADMIN_PASS")" "'$DB_USER'" "$(b64 "$DB_PASS")" "'$DB_NAME'" <"$dump" || return 1
+    rm -f "$dump"
+    sid=$(( $(echo 'SELECT @@server_id;' | mysql_old) + 1 )) || return 1
+    filter=""; for d in $DB_LIST; do filter+="${filter:+,}'$d.%'"; done
+    tunnel cancel || true
+    tunnel forward || { warn "could not open the SSH tunnel for the live sync"; return 1; }
+    remote repl-start "$DB_SVC" "$(b64 "$DB_ADMIN_PASS")" "$sid" "$(b64 "$file")" "$pos" "$(b64 "$filter")" >/dev/null || return 1
+}
+repl_cleanup() { remote repl-stop "$DB_SVC" "$(b64 "$DB_ADMIN_PASS")" || true; tunnel cancel || true; }
+
+# Marzban cron jobs (e.g. the hourly Telegram backup) move with Marzban
+cron_marzban_lines() { crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -i 'marzban' | grep -vi 'acme' || true; }
+cron_move() {
+    local cl b; cl="$(cron_marzban_lines)"
+    [ -n "$cl" ] || return 0
+    b="$(printf '%s\n' "$cl" | base64 -w0)"
+    if rsh "c=\$(echo $b | base64 -d); { crontab -l 2>/dev/null | grep -vxF \"\$c\"; echo \"\$c\"; } | crontab -"; then
+        L="$cl" awk 'BEGIN{n=split(ENVIRON["L"],a,"\n"); for(i=1;i<=n;i++) s[a[i]]=1} ($0 in s){print "#NXMIG_MOVED# " $0; next} {print}' < <(crontab -l) | crontab -
+        printf '%s\n' "$cl" >"$STATE_DIR/cron-moved"
+        printf '%s\n' "$cl" | sed 's/^/    cron moved to the new server: /'
+    else
+        warn "could not move these cron jobs, move them by hand: $cl"
+    fi
+}
+cron_back() {
+    crontab -l 2>/dev/null | grep -q '^#NXMIG_MOVED# ' && { crontab -l | sed 's/^#NXMIG_MOVED# //' | crontab -; info "cron jobs restored here"; }
+    [ -f "$STATE_DIR/cron-moved" ] || return 0
+    local b; b="$(base64 -w0 <"$STATE_DIR/cron-moved")"
+    rsh "c=\$(echo $b | base64 -d); crontab -l 2>/dev/null | grep -vxF \"\$c\" | crontab -" 2>/dev/null || warn "remove the marzban cron job on $NEW_IP by hand"
+    rm -f "$STATE_DIR/cron-moved"
 }
 
 nodes_lines() { printf '%s\n' "${NODES:-}"; }
@@ -584,9 +737,20 @@ cmd_prepare() {
     nodes_lines | remote nodes on
     remote replace-ip "'$XRAY_JSON'"
     step "6/7 Copying the database (online snapshot, old server keeps running)"
+    local t1=$SECONDS
     db_to_new
+    local tdb=$((SECONDS - t1))
+    info "database copied in ${tdb}s"
     step "7/7 Starting the test copy on the new server"
+    t1=$SECONDS
     remote start "'$(api_url "$NEW_IP")'" $FWD_PORTS || die "the test copy did not start, see the log above"
+    local tst=$((SECONDS - t1))
+    if repl_possible; then
+        echo "$((tst + 5))" >"$STATE_DIR/api-pause-estimate"
+        info "MySQL binlog is on: during the cutover the database is kept in live sync, so the pause does not include the ${tdb}s copy"
+    else
+        echo "$((tdb + tst + 5))" >"$STATE_DIR/api-pause-estimate"
+    fi
     local cnt; cnt="$(remote count)"
     info "users on the new server: ${cnt%% *} (old server: $USERS)"
     date -u +%FT%TZ >"$STATE_DIR/prepared"
@@ -595,6 +759,8 @@ cmd_prepare() {
     A test copy is running on $NEW_IP (Telegram/webhooks off, nodes blocked).
     Test it: dashboard at $(api_url "$NEW_IP")dashboard/ , or take a
     config and put $NEW_IP as its address - it must connect.
+    During the cutover the API will pause for about $(cat "$STATE_DIR/api-pause-estimate")s
+    VPN connections are not affected.
     When ready: bash $SELF cutover"
 }
 
@@ -607,7 +773,7 @@ cmd_cutover() {
     preflight; show_plan
     ensure_ssh; push_self
     echo
-    c_yel "    The API will pause for about 30-60 s; VPN users stay connected."
+    c_yel "    The API will pause for about $(cat "$STATE_DIR/api-pause-estimate" 2>/dev/null || echo 30-60)s; VPN users stay connected."
     c_yel "    Old Xray keeps its open connections for $DRAIN_MINUTES min, new ones go to $NEW_IP."
     if [ -t 0 ]; then read -r -p "    Type YES to start the cutover: " a; [ "$a" = YES ] || die "cancelled"; fi
     local t0; t0=$(date +%s)
@@ -621,8 +787,16 @@ cmd_cutover() {
     nodes_lines | remote nodes on
     remote replace-ip "'$XRAY_JSON'"
 
+    local REPL=0
+    if repl_possible; then
+        step "1b/7 Copying the database and keeping it in live sync (old server keeps running)"
+        if repl_start; then REPL=1; info "the new server's MySQL now follows the old one live"
+        else warn "live sync could not start - the database will be copied during the pause instead"; repl_cleanup; fi
+    fi
+
     rollback_quick() {
         c_red "    something failed - restoring the old server as it was"
+        [ "$REPL" = 0 ] || repl_cleanup
         remote stop || true
         nodes_lines | remote nodes on || true
         freeze off; apirst_off
@@ -639,7 +813,19 @@ cmd_cutover() {
     info "users at freeze: ${before%% *} (max id ${before##* })"
 
     step "3/7 Copying the final database"
-    db_to_new
+    if [ "$REPL" = 1 ]; then
+        local bl; bl="$(binlog_pos)"
+        if remote repl-finish "$DB_SVC" "$(b64 "$DB_ADMIN_PASS")" "$(b64 "${bl% *}")" "${bl#* }"; then
+            info "live sync caught up with the old server (binlog ${bl% *} ${bl#* })"
+            tunnel cancel || true
+        else
+            warn "live sync failed - copying the whole database now"
+            repl_cleanup
+            db_to_new
+        fi
+    else
+        db_to_new
+    fi
     if [ "$UPDATE_HOSTS" = 1 ]; then
         local n; n="$(remote update-hosts | tail -1)"
         info "host addresses changed $OLD_IP -> $NEW_IP: $n"
@@ -657,6 +843,7 @@ cmd_cutover() {
     apirst_off                 # the forwarder has its own reset rule
     trap - ERR
     nodes_lines | remote nodes off   # the new panel takes the nodes over now
+    cron_move || warn "cron jobs were not moved, check crontab on both servers"
     local code; code="$(http_code "$(api_url "$OLD_IP")")"
     info "API through the old IP answers: HTTP $code"
     c_green "    cutover done in $(( $(date +%s) - t0 ))s - everything now runs on $NEW_IP"
@@ -713,6 +900,7 @@ cmd_rollback() {
     rm -f "$APP_DIR"/MOVED_TO_*.txt
     mz_running || dc up -d >/dev/null 2>&1
     if ssh "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$NEW_SSH_USER@$NEW_IP" true 2>/dev/null; then push_self; remote stop; else warn "could not stop Marzban on $NEW_IP - stop it there by hand (cd $APP_DIR && docker compose down)"; fi
+    cron_back
     rm -f "$STATE_DIR/cutover"
     c_green "rolled back: Marzban runs on this server again"
 }
