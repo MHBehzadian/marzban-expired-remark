@@ -498,7 +498,7 @@ wait_healthy() { # url ports...
     local url=$1; shift
     local t=0 code cid ok p
     while [ $t -lt "$HEALTH_TIMEOUT" ]; do
-        sleep 3; t=$((t + 3))
+        sleep 1; t=$((t + 1))
         cid="$(mz_cid)"; [ -n "$cid" ] || continue
         [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = true ] || continue
         code="$(http_code "$url")"
@@ -826,7 +826,7 @@ cmd_cutover() {
     else
         db_to_new
     fi
-    if [ "$UPDATE_HOSTS" = 1 ]; then
+    if [ "$UPDATE_HOSTS" = 1 ] && printf '%s\n' "$INFO" | grep '^HOST_ADDR=' | grep -qF "$OLD_IP"; then
         local n; n="$(remote update-hosts | tail -1)"
         info "host addresses changed $OLD_IP -> $NEW_IP: $n"
     fi
