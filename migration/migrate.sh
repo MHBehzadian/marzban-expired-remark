@@ -423,8 +423,9 @@ r_main() {
     restore-sqlite)  # $1 = uploaded snapshot, $2 = db path
         rm -f "$2" "$2-wal" "$2-shm" "$2-journal"
         mv "$1" "$2" ;;
-    restore-mysql)   # dump on stdin; $1 db service, $2 admin user, $3 b64 admin pass, $4 app user, $5 b64 app pass, $6 app db
-        local svc=$1 user=$2 pass apu=$4 app cid ok=0 h=-h127.0.0.1 flush
+    restore-mysql)   # $1 db service, $2 admin user, $3 b64 admin pass, $4 app user, $5 b64 app pass, $6 app db, $7 dump file (.sql.gz)
+        local svc=$1 user=$2 pass apu=$4 app cid ok=0 h=-h127.0.0.1 flush sqlf="${7%.gz}"
+        gunzip -c "$7" >"$sqlf" && tail -n 2 "$sqlf" | grep -q 'Dump completed' || die "the dump file on the new server is damaged"
         pass="$(printf '%s' "$3" | base64 -d)"; app="$(printf '%s' "$5" | base64 -d)"
         [ "$user" = root ] && h=""
         dc up -d "$svc" >/dev/null 2>&1
@@ -441,7 +442,8 @@ r_main() {
             echo "STOP REPLICA; RESET REPLICA ALL;" | sql >/dev/null 2>&1 || true
             flush="$(echo "SELECT @@GLOBAL.innodb_flush_log_at_trx_commit;" | sql 2>/dev/null || echo 1)"
             echo "SET GLOBAL innodb_flush_log_at_trx_commit=2;" | sql
-            { echo "SET SESSION sql_log_bin=0;"; gunzip; } | sql
+            docker exec -i -e MYSQL_PWD="$pass" "$cid" sh -c 'c=$(command -v mariadb || command -v mysql); exec $c -uroot --init-command="SET SESSION sql_log_bin=0"' <"$sqlf" \
+                || { echo "SET GLOBAL innodb_flush_log_at_trx_commit=${flush:-1};" | sql; die "import failed (dump kept in $sqlf)"; }
             echo "SET GLOBAL innodb_flush_log_at_trx_commit=${flush:-1};" | sql
             if [ -n "$apu" ] && [ "$apu" != root ]; then   # make sure Marzban's own login works here
                 local pe="${app//\\/\\\\}"; pe="${pe//\'/\\\'}"
@@ -449,8 +451,9 @@ r_main() {
                     "$apu" "$pe" "$apu" "$pe" "$6" "$apu" | sql
             fi
         else
-            gunzip | sql
-        fi ;;
+            sql <"$sqlf" || die "import failed (dump kept in $sqlf)"
+        fi
+        rm -f "$7" "$sqlf" ;;
     repl-start)   # live sync from the old MySQL through the SSH tunnel; $1 svc $2 b64 root pass $3 server_id $4 b64 file $5 pos $6 b64 filter
         local pass pe file filter st
         pass="$(printf '%s' "$2" | base64 -d)"; file="$(printf '%s' "$4" | base64 -d)"; filter="$(printf '%s' "$6" | base64 -d)"
@@ -633,15 +636,28 @@ db_to_new() { # copy a consistent database snapshot to the new server
         rm -f "$snap"
         remote restore-sqlite "'$DATA_DIR/.nxmig-upload.sqlite3'" "'$SQLITE_PATH'"
     else
-        local cid; cid="$(dc ps -q "$DB_SVC")"
-        # shellcheck disable=SC2086
-        docker exec -e MYSQL_PWD="$DB_ADMIN_PASS" "$cid" sh -c \
-            'd=$(command -v mariadb-dump || command -v mysqldump); u=$1; shift; h=-h127.0.0.1; [ "$u" = root ] && h=""
-             exec $d -u"$u" $h --single-transaction --quick --routines --triggers --add-drop-database --databases "$@"' \
-            sh "$DB_ADMIN_USER" $DB_LIST \
-          | gzip -1 | remote restore-mysql "$DB_SVC" "'$DB_ADMIN_USER'" "$(printf '%s' "$DB_ADMIN_PASS" | base64 -w0)" \
-                "'$DB_USER'" "$(printf '%s' "$DB_PASS" | base64 -w0)" "'$DB_NAME'"
+        mysql_dump_file "" && mysql_send_restore
     fi
+}
+
+# dump the old MySQL into a local file and check it is complete; $1 = extra mysqldump option
+DUMP_FILE="$STATE_DIR/db-dump.sql.gz"
+mysql_dump_file() {
+    local cid; cid="$(dc ps -q "$DB_SVC")"
+    rm -f "$DUMP_FILE"
+    # shellcheck disable=SC2086
+    docker exec -e MYSQL_PWD="$DB_ADMIN_PASS" "$cid" sh -c \
+        'd=$(command -v mariadb-dump || command -v mysqldump); x=$1; u=$2; shift 2; h=-h127.0.0.1; [ "$u" = root ] && h=""
+         exec $d -u"$u" $h $x --single-transaction --quick --routines --triggers --add-drop-database --databases "$@"' \
+        sh "$1" "$DB_ADMIN_USER" $DB_LIST | gzip -1 >"$DUMP_FILE" || { c_red "    mysqldump failed"; return 1; }
+    zcat "$DUMP_FILE" | tail -n 2 | grep -q 'Dump completed' || { c_red "    the database dump is incomplete"; return 1; }
+    info "database dump: $(du -h "$DUMP_FILE" | cut -f1) (gzip)"
+}
+# copy the dump file to the new server (rsync checks it) and import it there
+mysql_send_restore() {
+    rsync -a -e "$RSYNC_SSH" "$DUMP_FILE" "$NEW_SSH_USER@$NEW_IP:$DUMP_FILE" || return 1
+    remote restore-mysql "$DB_SVC" "'$DB_ADMIN_USER'" "$(b64 "$DB_ADMIN_PASS")" "'$DB_USER'" "$(b64 "$DB_PASS")" "'$DB_NAME'" "'$DUMP_FILE'" || return 1
+    rm -f "$DUMP_FILE"
 }
 
 # ---- MySQL live sync (replication) so the API pause is only a few seconds ----
@@ -658,17 +674,12 @@ binlog_pos() { { echo 'SHOW BINARY LOG STATUS;' | mysql_old 2>/dev/null || echo 
 b64() { printf '%s' "$1" | base64 -w0; }
 tunnel() { ssh "${SSH_OPTS[@]}" -O "$1" -R "127.0.0.1:$REPL_PORT:127.0.0.1:${DB_PORT:-3306}" "$NEW_SSH_USER@$NEW_IP" 2>/dev/null; }
 repl_start() {
-    local dump="$STATE_DIR/repl-dump.sql.gz" p file pos sid filter d cid
-    cid="$(dc ps -q "$DB_SVC")"
-    rm -f "$dump"
-    # shellcheck disable=SC2086
-    docker exec -e MYSQL_PWD="$DB_ADMIN_PASS" "$cid" sh -c 'exec mysqldump -uroot --single-transaction --source-data=2 --quick --routines --triggers --add-drop-database --databases "$@"' sh $DB_LIST \
-        | gzip -1 >"$dump" || return 1
-    p="$( { zcat "$dump" || true; } | grep -m1 -oE "SOURCE_LOG_FILE='[^']+', SOURCE_LOG_POS=[0-9]+" || true)"
+    local p file pos sid filter d
+    mysql_dump_file --source-data=2 || return 1
+    p="$( { zcat "$DUMP_FILE" || true; } | grep -m1 -oE "SOURCE_LOG_FILE='[^']+', SOURCE_LOG_POS=[0-9]+" || true)"
     [ -n "$p" ] || { warn "no binlog position in the dump"; return 1; }
     file="$(sed -E "s/.*FILE='([^']+)'.*/\1/" <<<"$p")"; pos="${p##*=}"
-    remote restore-mysql "$DB_SVC" "'root'" "$(b64 "$DB_ADMIN_PASS")" "'$DB_USER'" "$(b64 "$DB_PASS")" "'$DB_NAME'" <"$dump" || return 1
-    rm -f "$dump"
+    mysql_send_restore || return 1
     sid=$(( $(echo 'SELECT @@server_id;' | mysql_old) + 1 )) || return 1
     filter=""; for d in $DB_LIST; do filter+="${filter:+,}'$d.%'"; done
     tunnel cancel || true
