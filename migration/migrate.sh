@@ -865,7 +865,7 @@ cmd_cutover() {
         while read -r addr p _ap; do
             [ -n "$addr" ] || continue
             for w in $(seq 1 12); do
-                rsh "ss -Htn state established 'dport = :$p' | grep -q ." && break
+                rsh "ss -Htn state established 'dst $addr and dport = :$p' | grep -q ." </dev/null && break
                 sleep 5
             done
             if [ "$w" -lt 12 ]; then info "node $addr: connected to the new panel"
